@@ -1706,4 +1706,18 @@ namespace input {
 
     return input;
   }
+
+  void warp_cursor(int x, int y, int /*total_width*/, int /*total_height*/) {
+    if (x < 0 || y < 0) {
+      return;
+    }
+    char cmd[128];
+    std::snprintf(cmd, sizeof(cmd),
+                  "ydotool mousemove --absolute -x %d -y %d 2>/dev/null",
+                  x, y);
+    int rc = std::system(cmd);
+    if (rc != 0) {
+      BOOST_LOG(debug) << "warp_cursor: ydotool mousemove returned " << rc;
+    }
+  }
 }  // namespace input

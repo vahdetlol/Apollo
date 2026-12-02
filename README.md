@@ -12,9 +12,30 @@ Major features:
 
 ## Usage
 
-Refer to LizardByte's documentation hosted on [Read the Docs](https://docs.lizardbyte.dev/projects/sunshine) for now.
+Refer to LizardByte's documentation hosted on [Read the Docs](https://docs.lizardbyte.dev/projects/sunshine) for general setup.
 
-Currently Virtual Display support is Windows only, Linux support is planned and will be implemented in the future.
+## Linux Virtual Display & Multi-Desktop Support
+
+This fork includes native Linux virtual display support powered by **EVDI** (`evdi-dkms` + `libevdi`) with automatic compositor isolation, per-client + per-resolution display scale memory, audio sink routing/recovery, multi-client stream sharing, and crash self-healing across Linux desktop environments:
+
+- **GNOME (Wayland & X11)**: Native `org.gnome.Mutter.DisplayConfig` D-Bus integration (`gio-2.0`) — atomic temporary layout switching (`method=1`, does not overwrite `monitors.xml`), fractional scaling, rotation/position/primary restoration, and optional Forge/Pop Shell tiling toggle.
+- **COSMIC (Wayland)**: `cosmic-randr` integration with serialized split-disable, DisplayID `>4K` support, and automatic `CosmicComp` autotile toggling.
+- **KDE Plasma (Wayland & X11)**: `kscreen-doctor` JSON layout query, atomic isolation, scale, rotation, and primary monitor restoration.
+- **Hyprland**: `hyprctl` JSON monitor management and batch layout isolation/restore.
+- **wlroots (Sway, River, Labwc, Wayfire)**: `wlr-randr --json` management.
+- **Generic X11**: `xrandr` isolation and restore.
+
+You can optionally force a backend with `APOLLO_DISPLAY_BACKEND=gnome|cosmic|kde|hyprland|wlroots|x11`.
+
+### Linux Requirements & Build
+
+- `evdi-dkms` and `libevdi` (kernel module loaded: `sudo modprobe evdi`)
+- `glib2` (`gio-2.0`) for native GNOME Mutter D-Bus support (plus `libnotify`, `libayatana-appindicator3` / `libappindicator`, `ffmpeg`, `openssl`, `libdrm`, `libcap`, `libevdev`, `libpulse`, `opus`, `miniupnpc`, `wayland`, `cmake`, `ninja`, `nodejs`, `npm`)
+
+```bash
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DUSE_STANDALONE_ASIO=ON
+cmake --build build --target sunshine -j"$(nproc)"
+```
 
 ## About Permission System
 

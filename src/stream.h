@@ -56,5 +56,10 @@ namespace stream {
     void join(session_t &session);
     state_e state(session_t &session);
     inline bool send(session_t& session, const std::string_view &payload);
+
+    /**
+     * @brief Lock-free read of the running_sessions atomic counter.
+     */
+    unsigned int active_session_count();
   }  // namespace session
 }  // namespace stream

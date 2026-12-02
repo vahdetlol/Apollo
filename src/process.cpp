@@ -59,7 +59,7 @@ namespace proc {
   int terminate_app_id = -1;
   std::string terminate_app_id_str;
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
   VDISPLAY::DRIVER_STATUS vDisplayDriverStatus = VDISPLAY::DRIVER_STATUS::UNKNOWN;
 
   void onVDisplayWatchdogFailed() {
@@ -82,6 +82,9 @@ namespace proc {
   public:
     ~deinit_t() {
       proc.terminate();
+#ifdef __linux__
+      VDISPLAY::closeVDisplayDevice();
+#endif
     }
   };
 
@@ -233,7 +236,7 @@ namespace proc {
       }
     }
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
     if (
       config::video.headless_mode        // Headless mode
       || launch_session->virtual_display // User requested virtual display
@@ -248,7 +251,11 @@ namespace proc {
       if (vDisplayDriverStatus == VDISPLAY::DRIVER_STATUS::OK) {
         // Try set the render adapter matching the capture adapter if user has specified one
         if (!config::video.adapter_name.empty()) {
+#ifdef _WIN32
           VDISPLAY::setRenderAdapterByName(platf::from_utf8(config::video.adapter_name));
+#else
+          VDISPLAY::setRenderAdapterByName(config::video.adapter_name);
+#endif
         }
 
         std::string device_name;
@@ -276,7 +283,11 @@ namespace proc {
           device_uuid = uuid_util::uuid_t::parse(launch_session->unique_id);
         }
 
+#ifdef _WIN32
         memcpy(&launch_session->display_guid, &device_uuid, sizeof(GUID));
+#else
+        launch_session->display_guid = device_uuid;
+#endif
 
         int target_fps = launch_session->fps ? launch_session->fps : 60000;
 
@@ -288,6 +299,7 @@ namespace proc {
           target_fps *= 2;
         }
 
+#ifdef _WIN32
         std::wstring vdisplayName = VDISPLAY::createVirtualDisplay(
           device_uuid_str.c_str(),
           device_name.c_str(),
@@ -296,6 +308,16 @@ namespace proc {
           target_fps,
           launch_session->display_guid
         );
+#else
+        std::string vdisplayName = VDISPLAY::createVirtualDisplay(
+          device_uuid_str.c_str(),
+          device_name.c_str(),
+          render_width,
+          render_height,
+          target_fps,
+          launch_session->display_guid
+        );
+#endif
 
         // No matter we get the display name or not, the virtual display might still be created.
         // We need to track it properly to remove the display when the session terminates.
@@ -318,7 +340,11 @@ namespace proc {
 
           // Set virtual_display to true when everything went fine
           this->virtual_display = true;
+#ifdef _WIN32
           this->display_name = platf::to_utf8(vdisplayName);
+#else
+          this->display_name = vdisplayName;
+#endif
 
           // When using virtual display, we don't care which display user configured to use.
           // So we always set output_name to the newly created virtual display as a workaround for
@@ -337,7 +363,6 @@ namespace proc {
     display_device::configure_display(config::video, *launch_session);
 
     // We should not preserve display state when using virtual display.
-    // It is already handled by Windows properly.
     if (this->virtual_display) {
       display_device::reset_persistence();
     }
@@ -745,11 +770,15 @@ namespace proc {
 
     bool has_run = _app_id > 0;
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
     // Revert HDR state
     if (has_run && !mode_changed_display.empty()) {
+#ifdef _WIN32
       auto displayNameW = platf::from_utf8(mode_changed_display);
       if (VDISPLAY::setDisplayHDRByName(displayNameW.c_str(), initial_hdr)) {
+#else
+      if (VDISPLAY::setDisplayHDRByName(mode_changed_display.c_str(), initial_hdr)) {
+#endif
         BOOST_LOG(info) << "HDR reverted for display " << mode_changed_display;
       } else {
         BOOST_LOG(info) << "HDR revert failed for display " << mode_changed_display;
@@ -1448,7 +1477,7 @@ namespace proc {
     }
 
     // Virtual Display entry
-  #ifdef _WIN32
+  #if defined(_WIN32) || defined(__linux__)
     if (vDisplayDriverStatus == VDISPLAY::DRIVER_STATUS::OK) {
       proc::ctx_t ctx;
       ctx.idx = std::to_string(i);
@@ -1567,7 +1596,7 @@ namespace proc {
       proc.terminate(false, false);
     }
 
-  #ifdef _WIN32
+  #if defined(_WIN32) || defined(__linux__)
     size_t fail_count = 0;
     while (fail_count < 5 && vDisplayDriverStatus != VDISPLAY::DRIVER_STATUS::OK) {
       initVDisplayDriver();

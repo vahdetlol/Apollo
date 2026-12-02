@@ -385,7 +385,14 @@ namespace crypto {
     const ASN1_BIT_STRING *asn1 = nullptr;
     X509_get0_signature(&asn1, nullptr, x.get());
 
-    return {(const char *) asn1->data, (std::size_t) asn1->length};
+    // OpenSSL 4 keeps ASN1_STRING internals opaque; use the public accessors.
+#if OPENSSL_VERSION_NUMBER >= 0x40100000L
+    return {(const char *) ASN1_STRING_get0_data(asn1),
+            (std::size_t) ASN1_STRING_get_length(asn1)};
+#else
+    return {(const char *) ASN1_STRING_get0_data(asn1),
+            (std::size_t) ASN1_STRING_length(asn1)};
+#endif
   }
 
   std::string rand(std::size_t bytes) {
@@ -455,7 +462,9 @@ namespace crypto {
 
     X509_set_pubkey(x509.get(), pkey.get());
 
-    auto name = X509_get_subject_name(x509.get());
+    // X509_get_subject_name() is const-qualified in newer OpenSSL releases,
+    // while adding the generated CN still requires a mutable X509_NAME.
+    auto name = const_cast<X509_NAME *>(X509_get_subject_name(x509.get()));
     X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, (const std::uint8_t *) cn.data(), cn.size(), -1, 0);
 
     X509_set_issuer_name(x509.get(), name);

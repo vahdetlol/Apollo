@@ -239,12 +239,25 @@ list(APPEND PLATFORM_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/platform/linux/misc.h"
         "${CMAKE_SOURCE_DIR}/src/platform/linux/misc.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/linux/audio.cpp"
+        "${CMAKE_SOURCE_DIR}/src/platform/linux/virtual_display.h"
+        "${CMAKE_SOURCE_DIR}/src/platform/linux/virtual_display.cpp"
+        "${CMAKE_SOURCE_DIR}/src/platform/linux/display_backend.h"
+        "${CMAKE_SOURCE_DIR}/src/platform/linux/display_backend.cpp"
+        "${CMAKE_SOURCE_DIR}/src/platform/linux/evdi_grab.cpp"
         "${CMAKE_SOURCE_DIR}/third-party/glad/src/egl.c"
         "${CMAKE_SOURCE_DIR}/third-party/glad/src/gl.c"
         "${CMAKE_SOURCE_DIR}/third-party/glad/include/EGL/eglplatform.h"
         "${CMAKE_SOURCE_DIR}/third-party/glad/include/KHR/khrplatform.h"
         "${CMAKE_SOURCE_DIR}/third-party/glad/include/glad/gl.h"
         "${CMAKE_SOURCE_DIR}/third-party/glad/include/glad/egl.h")
+
+pkg_check_modules(GIO gio-2.0)
+if(GIO_FOUND)
+    list(APPEND SUNSHINE_DEFINITIONS SUNSHINE_HAS_GIO=1)
+    include_directories(SYSTEM ${GIO_INCLUDE_DIRS})
+    link_directories(${GIO_LIBRARY_DIRS})
+    list(APPEND SUNSHINE_EXTERNAL_LIBRARIES ${GIO_LIBRARIES})
+endif()
 
 list(APPEND PLATFORM_LIBRARIES
         dl

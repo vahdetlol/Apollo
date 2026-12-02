@@ -282,4 +282,7 @@ namespace nvhttp {
     const bool allow_client_commands,
     const bool always_use_virtual_display
   );
+
+  double get_client_evdi_scale(const std::string& uuid, int width, int height);
+  bool update_client_evdi_scale(const std::string& uuid, int width, int height, double scale);
 }  // namespace nvhttp

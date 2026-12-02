@@ -32,6 +32,8 @@
 
 #ifdef _WIN32
   #include "platform/windows/virtual_display.h"
+#elif defined(__linux__)
+  #include "platform/linux/virtual_display.h"
 #endif
 
 #define VIRTUAL_DISPLAY_UUID "8902CB19-674A-403D-A587-41B092E900BA"
@@ -42,7 +44,7 @@
 namespace proc {
   using file_t = util::safe_ptr_v2<FILE, int, fclose>;
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
   extern VDISPLAY::DRIVER_STATUS vDisplayDriverStatus;
 #endif
 
@@ -183,6 +185,13 @@ namespace proc {
    * @return Unique pointer to `deinit_t` to manage cleanup
    */
   std::unique_ptr<platf::deinit_t> init();
+
+#if defined(_WIN32) || defined(__linux__)
+  /**
+   * @brief Initialize the virtual display driver.
+   */
+  void initVDisplayDriver();
+#endif
 
   /**
    * @brief Terminates all child processes in a process group.

@@ -252,6 +252,13 @@ namespace nvhttp {
         named_cert_node["enable_legacy_ordering"] = named_cert_p->enable_legacy_ordering;
         named_cert_node["allow_client_commands"] = named_cert_p->allow_client_commands;
         named_cert_node["always_use_virtual_display"] = named_cert_p->always_use_virtual_display;
+        if (!named_cert_p->preferred_evdi_scales.empty()) {
+          nlohmann::json scales_node = nlohmann::json::object();
+          for (const auto &kv : named_cert_p->preferred_evdi_scales) {
+            scales_node[kv.first] = kv.second;
+          }
+          named_cert_node["preferred_evdi_scales"] = scales_node;
+        }
 
         // Add "do" commands if available.
         if (!named_cert_p->do_cmds.empty()) {
@@ -349,6 +356,19 @@ namespace nvhttp {
         named_cert_p->enable_legacy_ordering = el.value("enable_legacy_ordering", true);
         named_cert_p->allow_client_commands = el.value("allow_client_commands", true);
         named_cert_p->always_use_virtual_display = el.value("always_use_virtual_display", false);
+        if (el.contains("preferred_evdi_scales") && el["preferred_evdi_scales"].is_object()) {
+          for (auto it = el["preferred_evdi_scales"].begin(); it != el["preferred_evdi_scales"].end(); ++it) {
+            if (it.value().is_number()) {
+              named_cert_p->preferred_evdi_scales[it.key()] = it.value().get<double>();
+            }
+          }
+        }
+        if (named_cert_p->preferred_evdi_scales.empty()) {
+          double legacy = el.value("preferred_evdi_scale", 0.0);
+          if (legacy > 0.0) {
+            named_cert_p->preferred_evdi_scales["*"] = legacy;
+          }
+        }
         // Load command entries for "do" and "undo" keys.
         named_cert_p->do_cmds = extract_command_entries(el, "do");
         named_cert_p->undo_cmds = extract_command_entries(el, "undo");
@@ -363,6 +383,42 @@ namespace nvhttp {
     }
 
     client_root = client;
+  }
+
+  namespace {
+    std::string scale_key_for(int width, int height) {
+      return std::to_string(width) + "x" + std::to_string(height);
+    }
+  }  // namespace
+
+  double get_client_evdi_scale(const std::string& uuid, int width, int height) {
+    auto key = scale_key_for(width, height);
+    for (auto &named_cert : client_root.named_devices) {
+      if (named_cert->uuid != uuid) continue;
+      auto exact = named_cert->preferred_evdi_scales.find(key);
+      if (exact != named_cert->preferred_evdi_scales.end()) {
+        return exact->second;
+      }
+      return 0.0;
+    }
+    return 0.0;
+  }
+
+  bool update_client_evdi_scale(const std::string& uuid, int width, int height, double scale) {
+    auto key = scale_key_for(width, height);
+    for (auto &named_cert : client_root.named_devices) {
+      if (named_cert->uuid != uuid) continue;
+      auto it = named_cert->preferred_evdi_scales.find(key);
+      if (it != named_cert->preferred_evdi_scales.end() && it->second == scale) {
+        return true;
+      }
+      named_cert->preferred_evdi_scales[key] = scale;
+      if (!config::sunshine.flags[config::flag::FRESH_STATE]) {
+        save_state();
+      }
+      return true;
+    }
+    return false;
   }
 
   void add_authorized_client(const p_named_cert_t& named_cert_p) {
@@ -930,7 +986,7 @@ namespace nvhttp {
 
       tree.put("root.Permission", std::to_string((uint32_t)named_cert_p->perm));
 
-    #ifdef _WIN32
+    #if defined(_WIN32) || defined(__linux__)
       tree.put("root.VirtualDisplayCapable", true);
       if (!!(named_cert_p->perm & PERM::_all_actions)) {
         tree.put("root.VirtualDisplayDriverReady", proc::vDisplayDriverStatus == VDISPLAY::DRIVER_STATUS::OK);
@@ -1393,7 +1449,7 @@ namespace nvhttp {
     // so we should use it if it's present in the args and there are
     // no active sessions we could be interfering with.
     const bool no_active_sessions {rtsp_stream::session_count() == 0};
-    if (no_active_sessions && args.find("localAudioPlayMode"s) != std::end(args)) {
+    if (args.find("localAudioPlayMode"s) != std::end(args)) {
       host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
     }
     auto launch_session = make_launch_session(host_audio, false, args, named_cert_p);
@@ -1481,6 +1537,15 @@ namespace nvhttp {
 
     tree.put("root.cancel", 1);
     tree.put("root.<xmlattr>.status_code", 200);
+
+    const int active = rtsp_stream::session_count();
+    if (active > 1) {
+      const int killed = rtsp_stream::terminate_sessions_by_uuid(named_cert_p->uuid);
+      BOOST_LOG(info) << "Multi-client Quit Session from [" << named_cert_p->name
+                      << "]: ended " << killed << " of its session(s), kept "
+                      << (active - killed) << " other session(s) alive";
+      return;
+    }
 
     rtsp_stream::terminate_sessions();
 

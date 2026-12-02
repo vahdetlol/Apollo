@@ -46,4 +46,6 @@ namespace input {
    * @return The major and minor axis pair.
    */
   std::pair<float, float> scale_client_contact_area(const std::pair<float, float> &val, uint16_t rotation, const std::pair<float, float> &scalar);
+
+  void warp_cursor(int x, int y, int total_width, int total_height);
 }  // namespace input

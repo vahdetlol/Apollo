@@ -27,7 +27,12 @@ namespace platf::mouse {
 
   void move_abs(input_raw_t *raw, const touch_port_t &touch_port, float x, float y) {
     if (raw->mouse) {
-      (*raw->mouse).move_abs(x, y, touch_port.width, touch_port.height);
+      float gx = x + static_cast<float>(touch_port.offset_x);
+      float gy = y + static_cast<float>(touch_port.offset_y);
+      (*raw->mouse).move_abs(static_cast<int>(gx),
+                              static_cast<int>(gy),
+                              touch_port.width,
+                              touch_port.height);
     }
   }
 

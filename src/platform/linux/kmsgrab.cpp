@@ -34,6 +34,21 @@ namespace fs = std::filesystem;
 
 namespace platf {
 
+  namespace {
+    bool is_evdi_drm_card(const std::string &card_name) {
+      auto driver_link = "/sys/class/drm/" + card_name + "/device/driver";
+      char drvname[64] = {};
+      ssize_t n = ::readlink(driver_link.c_str(), drvname, sizeof(drvname) - 1);
+      if (n <= 0) {
+        return false;
+      }
+      drvname[n] = '\0';
+      const char *basename = std::strrchr(drvname, '/');
+      basename = basename ? basename + 1 : drvname;
+      return std::strcmp(basename, "evdi") == 0;
+    }
+  }  // namespace
+
   namespace kms {
 
     class cap_sys_admin {
@@ -589,7 +604,12 @@ namespace platf {
       int init(const std::string &display_name, const ::video::config_t &config) {
         delay = std::chrono::nanoseconds {1s} / config.framerate;
 
-        int monitor_index = util::from_view(display_name);
+        int monitor_index = 0;
+        if (display_name.rfind("VIRTUAL-", 0) != 0) {
+          monitor_index = util::from_view(display_name);
+        } else {
+          BOOST_LOG(debug) << "Virtual display detected ["sv << display_name << "], using primary monitor for KMS capture"sv;
+        }
         int monitor = 0;
 
         fs::path card_dir {"/dev/dri"sv};
@@ -598,6 +618,10 @@ namespace platf {
 
           auto filestring = file.generic_string();
           if (filestring.size() < 4 || std::string_view {filestring}.substr(0, 4) != "card"sv) {
+            continue;
+          }
+
+          if (is_evdi_drm_card(filestring)) {
             continue;
           }
 
@@ -1593,6 +1617,12 @@ namespace platf {
 
       auto filestring = file.generic_string();
       if (std::string_view {filestring}.substr(0, 4) != "card"sv) {
+        continue;
+      }
+
+      if (is_evdi_drm_card(filestring)) {
+        BOOST_LOG(debug) << "Skipping EVDI card " << filestring
+                         << " in kms_display_names (handled by evdi_grab)";
         continue;
       }
 

@@ -143,6 +143,15 @@ if(${SUNSHINE_TRAY} STREQUAL 1)
                     libappindicator-gtk3 >= 12.10.0")
 endif()
 
+if(GIO_FOUND)
+    set(CPACK_DEBIAN_PACKAGE_DEPENDS "\
+                    ${CPACK_DEBIAN_PACKAGE_DEPENDS}, \
+                    libglib2.0-0")
+    set(CPACK_RPM_PACKAGE_REQUIRES "\
+                    ${CPACK_RPM_PACKAGE_REQUIRES}, \
+                    glib2")
+endif()
+
 # desktop file
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/${PROJECT_FQDN}.desktop"
         DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/applications")

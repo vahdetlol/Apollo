@@ -4,7 +4,10 @@
  */
 // standard includes
 #include <bitset>
+#include <cstdio>
+#include <cstdlib>
 #include <sstream>
+#include <sys/stat.h>
 #include <thread>
 
 // lib includes
@@ -464,8 +467,62 @@ namespace platf {
         return true;
       }
 
+      void move_sink_inputs_to(const std::string &sink) {
+        std::vector<std::uint32_t> inputs;
+        auto alarm = safe::make_alarm<int>();
+
+        cb_t<pa_sink_input_info *> f = [&](ctx_t::pointer, const pa_sink_input_info *info, int) {
+          if (!info) {
+            alarm->ring(0);
+            return;
+          }
+          inputs.push_back(info->index);
+        };
+
+        op_t op {pa_context_get_sink_input_info_list(ctx.get(), cb<pa_sink_input_info *>, &f)};
+        if (!op) {
+          BOOST_LOG(warning) << "Couldn't enumerate sink-inputs to move to ["sv << sink << "]"sv;
+          return;
+        }
+        alarm->wait();
+
+        std::size_t moved = 0;
+        for (auto idx : inputs) {
+          auto a = safe::make_alarm<int>();
+          op_t mv {pa_context_move_sink_input_by_name(ctx.get(), idx, sink.c_str(), success_cb, a.get())};
+          if (!mv) continue;
+          a->wait();
+          if (*a->status() == 0) {
+            ++moved;
+          }
+        }
+        if (moved) {
+          BOOST_LOG(info) << "Redirected "sv << moved << " active audio stream(s) to ["sv << sink << "]"sv;
+        }
+      }
+
       int set_sink(const std::string &sink) override {
         auto alarm = safe::make_alarm<int>();
+
+        if (sink.rfind("sink-sunshine-", 0) == 0) {
+          auto current = get_default_sink_name();
+          if (!current.empty() && current.rfind("sink-sunshine-", 0) != 0) {
+            if (const char *home = std::getenv("HOME")) {
+              std::string dir = std::string(home) + "/.cache/apollo";
+              ::mkdir(dir.c_str(), 0700);
+              std::string path = dir + "/original-audio-sink";
+              if (FILE *f = std::fopen(path.c_str(), "w")) {
+                std::fwrite(current.data(), 1, current.size(), f);
+                std::fclose(f);
+              }
+            }
+          }
+        } else {
+          if (const char *home = std::getenv("HOME")) {
+            std::string path = std::string(home) + "/.cache/apollo/original-audio-sink";
+            std::remove(path.c_str());
+          }
+        }
 
         BOOST_LOG(info) << "Setting default sink to: ["sv << sink << "]"sv;
         op_t op {
@@ -490,6 +547,10 @@ namespace platf {
         }
 
         requested_sink = sink;
+
+        if (sink.rfind("sink-sunshine-", 0) == 0) {
+          move_sink_inputs_to(sink);
+        }
 
         return 0;
       }
@@ -521,5 +582,43 @@ namespace platf {
     }
 
     return audio;
+  }
+
+  void audio_startup_recovery() {
+    const char *home = std::getenv("HOME");
+    if (!home) return;
+    std::string path = std::string(home) + "/.cache/apollo/original-audio-sink";
+    FILE *f = std::fopen(path.c_str(), "r");
+    if (!f) return;
+    std::string sink;
+    char buf[256];
+    while (std::fgets(buf, sizeof(buf), f)) {
+      sink.append(buf);
+    }
+    std::fclose(f);
+    while (!sink.empty() && (sink.back() == '\n' || sink.back() == '\r' || sink.back() == ' ')) {
+      sink.pop_back();
+    }
+    if (sink.empty() || sink.rfind("sink-sunshine-", 0) == 0) {
+      std::remove(path.c_str());
+      return;
+    }
+    BOOST_LOG(info) << "[audio] startup recovery: restoring default sink to ["sv << sink << "]"sv;
+    std::string quoted;
+    quoted.reserve(sink.size() + 2);
+    quoted += '\'';
+    for (char c : sink) {
+      if (c == '\'') quoted += "'\\''";
+      else quoted += c;
+    }
+    quoted += '\'';
+    std::string cmd = "pactl set-default-sink " + quoted + " 2>/dev/null";
+    int rc = std::system(cmd.c_str());
+    if (rc == 0) {
+      std::remove(path.c_str());
+      BOOST_LOG(info) << "[audio] startup recovery complete"sv;
+    } else {
+      BOOST_LOG(warning) << "[audio] startup recovery failed (pactl rc="sv << rc << ")"sv;
+    }
   }
 }  // namespace platf

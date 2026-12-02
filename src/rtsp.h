@@ -12,6 +12,7 @@
 // local includes
 #include "crypto.h"
 #include "thread_safe.h"
+#include "uuid.h"
 
 #ifdef _WIN32
   #include <windows.h>
@@ -60,6 +61,8 @@ namespace rtsp_stream {
 
   #ifdef _WIN32
     GUID display_guid{};
+  #else
+    uuid_util::uuid_t display_guid{};
   #endif
   };
 
@@ -87,6 +90,12 @@ namespace rtsp_stream {
    * @brief Terminates all running streaming sessions.
    */
   void terminate_sessions();
+
+  /**
+   * @brief Terminates streaming sessions whose device_uuid matches `uuid`.
+   * @return Number of sessions terminated.
+   */
+  int terminate_sessions_by_uuid(const std::string_view &uuid);
 
   /**
    * @brief Runs the RTSP server loop.
