@@ -266,6 +266,12 @@ if(GIO_FOUND AND PIPEWIRE_FOUND)
         "${CMAKE_SOURCE_DIR}/src/platform/linux/gnome_screencast.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/linux/gnome_screencast.h")
     list(APPEND SUNSHINE_EXTERNAL_LIBRARIES PkgConfig::PIPEWIRE)
+    pkg_check_modules(GNOME_BLACKOUT IMPORTED_TARGET gtk+-3.0>=3.22)
+    if(GNOME_BLACKOUT_FOUND)
+        list(APPEND SUNSHINE_DEFINITIONS SUNSHINE_HAS_GNOME_BLACKOUT=1)
+        list(APPEND PLATFORM_TARGET_FILES "${CMAKE_SOURCE_DIR}/src/platform/linux/gnome_blackout.cpp")
+        list(APPEND SUNSHINE_EXTERNAL_LIBRARIES PkgConfig::GNOME_BLACKOUT)
+    endif()
 endif()
 
 list(APPEND PLATFORM_LIBRARIES

@@ -30,6 +30,10 @@
   #include "platform/linux/virtual_display.h"
 #endif
 
+#ifdef SUNSHINE_HAS_GNOME_BLACKOUT
+  #include "platform/linux/display_backend.h"
+#endif
+
 #define PROBE_DISPLAY_UUID "38F72B96-B00C-4F21-8B6C-E1BFF1602B0E"
 
 extern "C" {
@@ -138,6 +142,11 @@ void mainThreadLoop(const std::shared_ptr<safe::event_t<bool>> &shutdown_event) 
 }
 
 int main(int argc, char *argv[]) {
+#ifdef SUNSHINE_HAS_GNOME_BLACKOUT
+  if (argc > 1 && std::string_view(argv[1]) == "--internal-blackout-monitors") {
+    return platf::run_gnome_blackout(argc - 2, argv + 2);
+  }
+#endif
   lifetime::argv = argv;
 
   task_pool_util::TaskPool::task_id_t force_shutdown = nullptr;

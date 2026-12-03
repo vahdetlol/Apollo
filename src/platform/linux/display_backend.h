@@ -20,6 +20,10 @@
 
 namespace platf {
 
+#ifdef SUNSHINE_HAS_GNOME_BLACKOUT
+  int run_gnome_blackout(int argc, char *argv[]);
+#endif
+
   struct OutputLayoutEntry {
     std::string name;
     std::string vendor;

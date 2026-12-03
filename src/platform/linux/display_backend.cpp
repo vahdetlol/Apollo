@@ -24,6 +24,9 @@
 #ifdef SUNSHINE_HAS_GIO
   #include <gio/gio.h>
 #endif
+#ifdef SUNSHINE_HAS_GNOME_BLACKOUT
+  #include <gtk/gtk.h>
+#endif
 
 // local includes
 #include "display_backend.h"
@@ -573,97 +576,62 @@ namespace platf {
         return true;
       }
 
-#ifdef SUNSHINE_HAS_GNOME_SCREENCAST
-      static bool has_active_nvidia_scanout() {
-        const fs::path drm_class = "/sys/class/drm";
-        std::error_code error;
-        for (const auto &entry : fs::directory_iterator(drm_class, error)) {
-          const auto name = entry.path().filename().string();
-          const auto separator = name.find('-');
-          if (!name.starts_with("card") || separator == std::string::npos) {
+#ifdef SUNSHINE_HAS_GNOME_BLACKOUT
+      using blackout_child = std::unique_ptr<GSubprocess, decltype(&g_object_unref)>;
+
+      static blackout_child paint_physical_outputs(const MutterState &state,
+                                                   const std::string &virtual_output,
+                                                   const std::vector<OutputLayoutEntry> &physicals,
+                                                   const std::atomic<bool> &abort_requested) {
+        std::vector<std::string> arguments {"/proc/self/exe", "--internal-blackout-monitors"};
+        for (const auto &logical : state.logicals) {
+          const auto &connectors = logical.connectors;
+          if (std::find(connectors.begin(), connectors.end(), virtual_output) != connectors.end()) {
             continue;
           }
-          std::string enabled, dpms, status;
-          std::ifstream(entry.path() / "enabled") >> enabled;
-          std::ifstream(entry.path() / "dpms") >> dpms;
-          std::ifstream(entry.path() / "status") >> status;
-          if (enabled != "enabled" || dpms != "On" || status != "connected") {
-            continue;
-          }
-          const auto driver = fs::read_symlink(drm_class / name.substr(0, separator) / "device" / "driver", error);
-          if (!error && driver.filename() == "nvidia") {
-            return true;
+          if (std::any_of(physicals.begin(), physicals.end(), [&](const auto &physical) {
+                return std::find(connectors.begin(), connectors.end(), physical.name) != connectors.end();
+              })) {
+            arguments.push_back(std::to_string(logical.x));
+            arguments.push_back(std::to_string(logical.y));
           }
         }
-        return false;
-      }
-
-      static void clear_stale_nvidia_scanout(const std::string &virtual_output,
-                                            const std::atomic<bool> &abort_requested) {
-        if (abort_requested.load(std::memory_order_acquire) || !has_active_nvidia_scanout()) {
-          return;
-        }
-        MutterState state;
-        if (!fetch_state(state) || state.logicals.size() != 1) {
-          return;
-        }
-        const auto &connectors = state.logicals.front().connectors;
-        if (connectors.size() != 1 || connectors.front() != virtual_output) {
-          return;
+        if (arguments.size() == 2 || abort_requested.load(std::memory_order_acquire)) {
+          return {nullptr, g_object_unref};
         }
 
-        constexpr auto service = "org.gnome.Mutter.DisplayConfig";
-        constexpr auto path = "/org/gnome/Mutter/DisplayConfig";
-        constexpr auto properties = "org.freedesktop.DBus.Properties";
-        constexpr auto power = "PowerSaveMode";
-        constexpr gint32 on = 0;
-        constexpr gint32 off = 3;
-        std::unique_ptr<GDBusConnection, decltype(&g_object_unref)> bus(
-          g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, nullptr), g_object_unref);
-        if (!bus) {
-          return;
+        std::vector<const char *> argv;
+        for (const auto &argument : arguments) {
+          argv.push_back(argument.c_str());
+        }
+        argv.push_back(nullptr);
+        blackout_child child(g_subprocess_newv(argv.data(), G_SUBPROCESS_FLAGS_STDOUT_PIPE, nullptr),
+                             g_object_unref);
+        if (!child) {
+          BOOST_LOG(warning) << "[gnome-mutter] Could not start physical monitor blackout";
+          return child;
         }
 
-        using variant_ptr = std::unique_ptr<GVariant, decltype(&g_variant_unref)>;
-        variant_ptr reply(g_dbus_connection_call_sync(
-          bus.get(), service, path, properties, "Get", g_variant_new("(ss)", service, power),
-          G_VARIANT_TYPE("(v)"), G_DBUS_CALL_FLAGS_NONE, 1500, nullptr, nullptr), g_variant_unref);
-        if (!reply) {
-          return;
-        }
-        GVariant *value = nullptr;
-        g_variant_get(reply.get(), "(v)", &value);
-        variant_ptr current(value, g_variant_unref);
-        if (!g_variant_is_of_type(current.get(), G_VARIANT_TYPE_INT32) ||
-            g_variant_get_int32(current.get()) != on || abort_requested.load(std::memory_order_acquire)) {
-          return;
-        }
-
-        const auto set_power = [&](gint32 mode) {
-          variant_ptr result(g_dbus_connection_call_sync(
-            bus.get(), service, path, properties, "Set",
-            g_variant_new("(ssv)", service, power, g_variant_new_int32(mode)),
-            G_VARIANT_TYPE_UNIT, G_DBUS_CALL_FLAGS_NONE, 1500, nullptr, nullptr), g_variant_unref);
-          return static_cast<bool>(result);
-        };
-
-        // A native virtual output has no KMS scanout. Explicitly stop any
-        // lingering physical scanout, then return Mutter to its previous mode.
-        if (set_power(off)) {
-          const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
-          while (std::chrono::steady_clock::now() < deadline &&
-                 !abort_requested.load(std::memory_order_acquire) && has_active_nvidia_scanout()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        auto *ready = G_POLLABLE_INPUT_STREAM(g_subprocess_get_stdout_pipe(child.get()));
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (std::chrono::steady_clock::now() < deadline && !abort_requested.load(std::memory_order_acquire)) {
+          char painted = 0;
+          GError *error = nullptr;
+          const auto bytes = g_pollable_input_stream_read_nonblocking(ready, &painted, 1, nullptr, &error);
+          if (bytes == 1 && painted == '1') {
+            return child;
           }
+          const bool pending = g_error_matches(error, G_IO_ERROR, G_IO_ERROR_WOULD_BLOCK);
+          g_clear_error(&error);
+          if (!pending) {
+            break;
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(25));
         }
-        // A timed-out D-Bus call can still have changed the property.
-        if (!set_power(on) && !set_power(on)) {
-          BOOST_LOG(warning) << "[gnome-mutter] Could not reset PowerSaveMode after NVIDIA scanout cleanup";
-        } else if (has_active_nvidia_scanout()) {
-          BOOST_LOG(warning) << "[gnome-mutter] NVIDIA physical scanout remained active after virtual isolation";
-        } else {
-          BOOST_LOG(info) << "[gnome-mutter] Disabled stale NVIDIA physical scanout";
-        }
+        g_subprocess_force_exit(child.get());
+        g_subprocess_wait(child.get(), nullptr, nullptr);
+        BOOST_LOG(warning) << "[gnome-mutter] Physical monitor blackout did not confirm a fullscreen frame";
+        return {nullptr, g_object_unref};
       }
 #endif
 
@@ -929,7 +897,7 @@ namespace platf {
                                   int height,
                                   int refresh_hz,
                                   double scale,
-                                  const std::vector<OutputLayoutEntry> & /*physicals_to_disable*/,
+                                  const std::vector<OutputLayoutEntry> &physicals_to_disable,
                                   const std::atomic<bool> &abort_requested,
                                   bool &inline_rollback_done) override {
         inline_rollback_done = false;
@@ -961,15 +929,26 @@ namespace platf {
         only_evdi.primary = true;
         only_evdi.connector_modes.emplace_back(evdi_name, mode->id);
 
-        if (!apply_monitors_config(state.serial, state.supports_changing_layout_mode, {only_evdi})) {
-          return false;
-        }
-#ifdef SUNSHINE_HAS_GNOME_SCREENCAST
+#ifdef SUNSHINE_HAS_GNOME_BLACKOUT
+        blackout_child blackout(nullptr, g_object_unref);
         if (evdi_name == VDISPLAY::gnomeVirtualConnector()) {
-          clear_stale_nvidia_scanout(evdi_name, abort_requested);
+          blackout = paint_physical_outputs(state, evdi_name, physicals_to_disable, abort_requested);
         }
 #endif
-        return true;
+        const bool applied = !abort_requested.load(std::memory_order_acquire) &&
+                             apply_monitors_config(state.serial, state.supports_changing_layout_mode, {only_evdi});
+#ifdef SUNSHINE_HAS_GNOME_BLACKOUT
+        if (blackout) {
+          if (applied) {
+            // Keep the black surfaces mapped until Mutter removes the outputs.
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            BOOST_LOG(info) << "[gnome-mutter] Isolated virtual display after painting physical outputs black";
+          }
+          g_subprocess_force_exit(blackout.get());
+          g_subprocess_wait(blackout.get(), nullptr, nullptr);
+        }
+#endif
+        return applied;
       }
 
       bool wait_evdi_unplugged_for_restore(int timeout_ms) override {
