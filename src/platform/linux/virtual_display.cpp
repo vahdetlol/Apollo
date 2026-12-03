@@ -961,30 +961,6 @@ namespace VDISPLAY {
 
   }
 
-#ifdef SUNSHINE_HAS_GNOME_SCREENCAST
-  static bool has_connected_nvidia_output() {
-    const fs::path drm_class = "/sys/class/drm";
-    std::error_code error;
-    for (const auto &entry : fs::directory_iterator(drm_class, error)) {
-      const auto name = entry.path().filename().string();
-      const auto separator = name.find('-');
-      if (!name.starts_with("card") || separator == std::string::npos) {
-        continue;
-      }
-      std::string status;
-      std::ifstream(entry.path() / "status") >> status;
-      if (status != "connected") {
-        continue;
-      }
-      const auto driver = fs::read_symlink(drm_class / name.substr(0, separator) / "device" / "driver", error);
-      if (!error && driver.filename() == "nvidia") {
-        return true;
-      }
-    }
-    return false;
-  }
-#endif
-
   std::string createVirtualDisplay(
     const char *s_client_uid,
     const char *s_client_name,
@@ -1041,23 +1017,11 @@ namespace VDISPLAY {
           break;
         }
       }
-    }
-
-    bool tried_evdi = false;
-    if (!vdinfo.screencast && shared_evdi.refcount == 0 &&
-        platf::create_display_backend()->name() == "gnome-mutter") {
-      // A Mutter-only layout can leave NVIDIA scanout running on the last
-      // physical frame. Keep a KMS output for isolation and capture it via PipeWire.
-      if (evdi_available && has_connected_nvidia_output()) {
-        BOOST_LOG(info) << "[VDISPLAY] Using EVDI topology for connected NVIDIA outputs";
-        attach_evdi_locked(vdinfo);
-        tried_evdi = true;
-      }
-      if (!vdinfo.using_evdi) {
+      if (!vdinfo.screencast && platf::create_display_backend()->name() == "gnome-mutter") {
         vdinfo.screencast = platf::gnome_screencast_t::start_virtual(original_width, original_height, fps_hz);
       }
     }
-    if (!vdinfo.screencast && !tried_evdi)
+    if (!vdinfo.screencast)
 #endif
     {
       attach_evdi_locked(vdinfo);
