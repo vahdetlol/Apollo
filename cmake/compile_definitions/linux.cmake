@@ -259,6 +259,15 @@ if(GIO_FOUND)
     list(APPEND SUNSHINE_EXTERNAL_LIBRARIES ${GIO_LIBRARIES})
 endif()
 
+pkg_check_modules(PIPEWIRE IMPORTED_TARGET libpipewire-0.3 libspa-0.2)
+if(GIO_FOUND AND PIPEWIRE_FOUND)
+    list(APPEND SUNSHINE_DEFINITIONS SUNSHINE_HAS_GNOME_SCREENCAST=1)
+    list(APPEND PLATFORM_TARGET_FILES
+        "${CMAKE_SOURCE_DIR}/src/platform/linux/gnome_screencast.cpp"
+        "${CMAKE_SOURCE_DIR}/src/platform/linux/gnome_screencast.h")
+    list(APPEND SUNSHINE_EXTERNAL_LIBRARIES PkgConfig::PIPEWIRE)
+endif()
+
 list(APPEND PLATFORM_LIBRARIES
         dl
         pulse

@@ -28,6 +28,10 @@
 // local includes
 #include "display_backend.h"
 #include "src/logging.h"
+#ifdef SUNSHINE_HAS_GNOME_SCREENCAST
+  #include "src/utility.h"
+  #include "virtual_display.h"
+#endif
 
 namespace fs = std::filesystem;
 using namespace std::literals;
@@ -41,7 +45,7 @@ namespace platf {
       return true;
     }
     if (product.rfind("APV", 0) == 0 && product.size() >= 12) {
-      if (vendor.empty() || vendor == "APL" || vendor.find("Arlotto") != std::string_view::npos) {
+      if (vendor.empty() || vendor == "APL" || vendor == "ARL" || vendor.find("Arlotto") != std::string_view::npos) {
         return true;
       }
     }
@@ -612,6 +616,9 @@ namespace platf {
         if (!fetch_state(state)) return false;
 
         const auto sysfs_conns = sysfs_evdi_connectors();
+#ifdef SUNSHINE_HAS_GNOME_SCREENCAST
+        const auto virtual_connector = VDISPLAY::gnomeVirtualConnector();
+#endif
         out = {};
         bool found_evdi = false;
 
@@ -642,6 +649,11 @@ namespace platf {
           entry.serial = mon.serial;
           entry.is_evdi = is_apollo_evdi_identity(mon.vendor, mon.product) ||
                           matches_sysfs_evdi_connector(mon.connector, sysfs_conns);
+#ifdef SUNSHINE_HAS_GNOME_SCREENCAST
+          if (!virtual_connector.empty()) {
+            entry.is_evdi = mon.connector == virtual_connector;
+          }
+#endif
           entry.enabled = (lm_match != nullptr);
           if (lm_match) {
             entry.x = lm_match->x;
@@ -959,7 +971,21 @@ namespace platf {
       }
 
       bool verify_outputs_enabled(const std::vector<OutputLayoutEntry> &targets, int timeout_ms) override {
-        return default_verify_enabled(*this, targets, timeout_ms);
+        // The EVDI connector may already have disappeared, so verify against
+        // Mutter's logical monitors directly.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        do {
+          MutterState state;
+          if (fetch_state(state) && std::all_of(targets.begin(), targets.end(), [&](const auto &target) {
+                return std::any_of(state.logicals.begin(), state.logicals.end(), [&](const auto &logical) {
+                  return std::find(logical.connectors.begin(), logical.connectors.end(), target.name) != logical.connectors.end();
+                });
+              })) {
+            return true;
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        } while (std::chrono::steady_clock::now() < deadline);
+        return false;
       }
 
       bool supports_tiling_toggle() const override {

@@ -7,11 +7,18 @@
 // standard includes
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
 // local includes
 #include "src/uuid.h"
+
+#ifdef SUNSHINE_HAS_GNOME_SCREENCAST
+namespace platf {
+  class gnome_screencast_t;
+}
+#endif
 
 namespace VDISPLAY {
 
@@ -149,17 +156,23 @@ namespace VDISPLAY {
   std::vector<std::string> matchDisplay(const std::string &sMatch);
 
   /**
-   * @brief Check if a display is an EVDI virtual display.
+   * @brief Check if Apollo can capture the named virtual display.
    * @param displayName The name of the display to check.
-   * @return true if the display is an EVDI virtual display, false otherwise.
+   * @return true for an EVDI or Mutter virtual display.
    */
-  bool isEvdiDisplay(const std::string &displayName);
+  bool isCapturableVirtualDisplay(const std::string &displayName);
 
   /**
-   * @brief Return the name of any currently-active EVDI virtual display, or
+   * @brief Return the name of any currently-active capturable virtual display, or
    *        an empty string if none exists.
    */
-  std::string firstActiveEvdiName();
+  std::string firstCapturableVirtualDisplay();
+
+#ifdef SUNSHINE_HAS_GNOME_SCREENCAST
+  std::shared_ptr<platf::gnome_screencast_t> findGnomeScreencast(const std::string &displayName);
+  std::string gnomeVirtualConnector();
+  bool fallBackToEvdi(const std::shared_ptr<platf::gnome_screencast_t> &screencast);
+#endif
 
   /**
    * @brief Get the DRM card index for an EVDI display.
@@ -187,15 +200,16 @@ namespace VDISPLAY {
     uint32_t pixel_format;  ///< DRM fourcc from evdi_mode (0 if unknown)
     uint64_t timestamp_ns;  ///< CLOCK_MONOTONIC timestamp at frame ready
     int dirty_rect_count;
+    std::shared_ptr<const void> buffer_owner;  ///< Keeps libevdi pixels alive during teardown.
   };
 
   /**
    * @brief Request a frame update from EVDI and block until it is ready.
-   * @retval 0 frame populated with new contents
+   * @retval 0 frame populated with updated pixels or cached pixels for a cursor event
    * @retval 1 timeout (no new frame arrived in time)
    * @retval -1 error (display gone, EVDI failure, etc.)
    */
-  int captureFrame(const std::string &displayName, CapturedFrame *frame, int timeout_ms);
+  int captureFrame(const std::string &displayName, CapturedFrame *frame, int timeout_ms = 200);
 
   /**
    * @brief Reset the capture state so the next captureFrame call blocks

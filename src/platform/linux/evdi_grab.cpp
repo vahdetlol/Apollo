@@ -28,6 +28,9 @@
 
 // local includes
 #include "display_backend.h"
+#ifdef SUNSHINE_HAS_GNOME_SCREENCAST
+  #include "gnome_screencast.h"
+#endif
 #include "src/config.h"
 #include "src/input.h"
 #include "src/logging.h"
@@ -49,9 +52,15 @@ namespace platf {
     constexpr uint32_t kDrmFormatABGR8888 = 0x34324241u;
 
     struct evdi_img_t: public img_t {
-      ~evdi_img_t() override {
-        delete[] data;
-        data = nullptr;
+      std::vector<uint8_t> pixels;
+
+      void resize(int image_width, int image_height, int stride) {
+        width = image_width;
+        height = image_height;
+        row_pitch = stride;
+        pixel_pitch = 4;
+        pixels.resize(static_cast<size_t>(stride) * height);
+        data = pixels.data();
       }
     };
 
@@ -179,7 +188,6 @@ namespace platf {
     public:
       evdi_display_t(const std::string &name, const video::config_t &config):
           display_name_(name),
-          mem_type_(mem_type_e::system),
           delay_(std::chrono::nanoseconds(1'000'000'000ll / std::max(config.framerate, 1))),
           requested_width_(config.width),
           requested_height_(config.height),
@@ -194,12 +202,6 @@ namespace platf {
         env_width = width;
         env_height = height;
         stride_ = width * 4;
-
-        if (!VDISPLAY::registerCaptureBuffer(display_name_)) {
-          BOOST_LOG(error) << "[evdi_grab] Failed to register capture buffer for "
-                           << display_name_;
-          return false;
-        }
 
         BOOST_LOG(info) << "[evdi_grab] Active display backend: " << backend_->name();
 
@@ -228,19 +230,6 @@ namespace platf {
           }
         }
 
-        VDISPLAY::CapturedFrame probe {};
-        int rc = VDISPLAY::captureFrame(display_name_, &probe, 500);
-        if (rc < 0) {
-          BOOST_LOG(error) << "[evdi_grab] Initial captureFrame failed for " << display_name_;
-          return false;
-        }
-
-        if (probe.width > 0) width = probe.width;
-        if (probe.height > 0) height = probe.height;
-        env_width = width;
-        env_height = height;
-        stride_ = (probe.stride > 0) ? probe.stride : (width * 4);
-
         auto leftover = read_restore_layout();
         if (!leftover.empty()) {
           BOOST_LOG(info) << "[evdi_grab] Preserving pending restore snapshot ("
@@ -248,7 +237,38 @@ namespace platf {
         }
 
         CompositorLayout layout {};
-        if (backend_->query_layout(layout)) {
+        const bool layout_found = backend_->query_layout(layout);
+        VDISPLAY::CapturedFrame probe {};
+#ifdef SUNSHINE_HAS_GNOME_SCREENCAST
+        screencast_ = VDISPLAY::findGnomeScreencast(display_name_);
+        native_screencast_ = static_cast<bool>(screencast_);
+        if (!screencast_ && layout_found && layout.evdi_enabled && backend_->name() == "gnome-mutter") {
+          screencast_ = gnome_screencast_t::start(layout.evdi_output_name);
+          if (!screencast_) {
+            BOOST_LOG(warning) << "[evdi_grab] Mutter capture unavailable; using libevdi";
+          }
+        }
+        if (screencast_) {
+          screencast_->initial_format(probe);
+        } else
+#endif
+        {
+          if (!start_evdi_capture()) {
+            return false;
+          }
+          if (VDISPLAY::captureFrame(display_name_, &probe, 500) < 0) {
+            BOOST_LOG(error) << "[evdi_grab] Initial captureFrame failed for " << display_name_;
+            return false;
+          }
+        }
+
+        if (probe.width > 0) width = probe.width;
+        if (probe.height > 0) height = probe.height;
+        env_width = width;
+        env_height = height;
+        stride_ = probe.stride > 0 ? probe.stride : width * 4;
+
+        if (layout_found) {
           offset_x = layout.evdi_offset_x;
           offset_y = layout.evdi_offset_y;
           if (layout.other_enabled_outputs.empty() && offset_x == 0 && offset_y == 0) {
@@ -385,8 +405,10 @@ namespace platf {
                 BOOST_LOG(info) << "[evdi_grab] Restoring " << restore_targets.size()
                                 << " physical output(s) via " << backend->name();
                 if (backend->restore_outputs(restore_targets) &&
-                    backend->verify_outputs_enabled(restore_targets, 3000)) {
-                  clear_restore_layout();
+                    backend->verify_outputs_enabled(restore_targets, 8000)) {
+                  if (stream::session::active_session_count() == 0) {
+                    clear_restore_layout();
+                  }
                   BOOST_LOG(info) << "[evdi_grab] Output restore complete";
                   return;
                 }
@@ -470,7 +492,7 @@ namespace platf {
               now >= disable_after && now >= liveness_deadline) {
             liveness_gave_up = true;
             disable_check_done = true;
-            BOOST_LOG(warning) << "[evdi_grab] EVDI produced no painted frame within 10s — "
+            BOOST_LOG(warning) << "[evdi_grab] Virtual display produced no painted frame within 10s — "
                                   "keeping physical outputs ON (degraded mode)";
           }
 
@@ -490,8 +512,7 @@ namespace platf {
               }
             }
 
-            if (pending_restore) {
-              BOOST_LOG(info) << "[evdi_grab] Monitor restore already pending; preserving snapshot";
+            if (pending_restore && disabled_outputs_.empty()) {
               scale_apply_done->store(true, std::memory_order_release);
             } else if (disabled_outputs_.empty()) {
               BOOST_LOG(info) << "[evdi_grab] No physical outputs to disable (staying warm for resume)";
@@ -528,7 +549,11 @@ namespace platf {
                 }
                 scale_apply_done->store(true, std::memory_order_release);
               } else {
-                persist_restore_layout(disabled_outputs_);
+                if (pending_restore) {
+                  BOOST_LOG(info) << "[evdi_grab] Preserving pending restore snapshot while isolating outputs";
+                } else {
+                  persist_restore_layout(disabled_outputs_);
+                }
                 restore_guard.armed = true;
                 restore_guard.split->in_flight.store(true, std::memory_order_release);
 
@@ -545,7 +570,8 @@ namespace platf {
                              first_session = (stream::session::active_session_count() <= 1),
                              apply_done = scale_apply_done,
                              reinit_flag = reinit_after_isolate,
-                             had_offset]() mutable {
+                             had_offset,
+                             pending_restore]() mutable {
                   struct InFlightGuard {
                     std::shared_ptr<SplitDisableState> s;
                     ~InFlightGuard() {
@@ -564,7 +590,7 @@ namespace platf {
                     evdi, w, h, fps, target_scale, targets,
                     split->abort_requested, inline_rb
                   );
-                  if (inline_rb) {
+                  if (inline_rb && !pending_restore) {
                     split->inline_rollback_done.store(true, std::memory_order_release);
                   }
                   apply_done->store(true, std::memory_order_release);
@@ -576,18 +602,45 @@ namespace platf {
             }
           }
 
-          VDISPLAY::CapturedFrame frame {};
-          int rc = VDISPLAY::captureFrame(display_name_, &frame, 1000);
-          if (rc < 0) {
-            BOOST_LOG(warning) << "[evdi_grab] captureFrame returned error, requesting reinit";
-            return capture_e::reinit;
-          }
-
           std::shared_ptr<img_t> img_out;
           if (!pull_free_image_cb(img_out)) {
             return capture_e::ok;
           }
           auto *img = static_cast<evdi_img_t *>(img_out.get());
+
+          VDISPLAY::CapturedFrame frame {};
+          bool compositor_frame = false;
+          int rc;
+#ifdef SUNSHINE_HAS_GNOME_SCREENCAST
+          if (screencast_) {
+            rc = screencast_->capture(frame, img->pixels);
+            img->data = img->pixels.data();
+            if (rc < 0) {
+              if (native_screencast_) {
+                if (VDISPLAY::fallBackToEvdi(screencast_)) {
+                  BOOST_LOG(warning) << "[evdi_grab] Mutter virtual stream ended; switching topology to EVDI";
+                  restore_guard.skip_for_reinit = true;
+                  return capture_e::reinit;
+                }
+                return capture_e::ok;
+              }
+              BOOST_LOG(warning) << "[evdi_grab] Mutter capture ended; using libevdi";
+              screencast_.reset();
+              if (!start_evdi_capture()) {
+                return capture_e::reinit;
+              }
+              continue;
+            }
+            compositor_frame = true;
+          } else
+#endif
+          {
+            rc = VDISPLAY::captureFrame(display_name_, &frame);
+          }
+          if (rc < 0) {
+            BOOST_LOG(warning) << "[evdi_grab] captureFrame returned error, requesting reinit";
+            return capture_e::reinit;
+          }
 
           if (rc == 1) {
             if (!push_captured_image_cb(std::move(img_out), false)) {
@@ -597,7 +650,7 @@ namespace platf {
           }
 
           if (frame.width != width || frame.height != height || frame.stride != stride_) {
-            BOOST_LOG(info) << "[evdi_grab] Reinitializing capture after EVDI scanout changed to "
+            BOOST_LOG(info) << "[evdi_grab] Reinitializing capture after virtual scanout changed to "
                             << frame.width << "x" << frame.height;
             restore_guard.skip_for_reinit = true;
             return capture_e::reinit;
@@ -610,42 +663,39 @@ namespace platf {
             for (size_t i = 0; i < span; i += step) {
               acc |= frame.data[i];
             }
-            if (acc != 0) {
+            if (compositor_frame || acc != 0) {
               evdi_live = true;
-              BOOST_LOG(info) << "[evdi_grab] EVDI confirmed live (fourcc=0x"
+              BOOST_LOG(info) << "[evdi_grab] Virtual display confirmed live (fourcc=0x"
                               << std::hex << frame.pixel_format << std::dec << ")";
             }
           }
 
           if (img->width != width || img->height != height) {
-            delete[] img->data;
-            img->width = width;
-            img->height = height;
-            img->row_pitch = stride_;
-            img->pixel_pitch = 4;
-            img->data = new uint8_t[static_cast<size_t>(stride_) * height];
+            img->resize(width, height, stride_);
           }
 
-          // Convert only when the compositor scans out XBGR/ABGR (memory RGBX).
-          // Compositors using XRGB/ARGB (e.g. GNOME Mutter, KWin, Xorg) already
-          // produce BGRX in memory matching AV_PIX_FMT_BGR0.
-          const bool needs_rb_swap =
-            (frame.pixel_format == kDrmFormatXBGR8888 || frame.pixel_format == kDrmFormatABGR8888);
-          if (needs_rb_swap) {
-            const uint8_t *src = frame.data;
-            uint8_t *dst = img->data;
-            const size_t pixels = static_cast<size_t>(width) * height;
-            for (size_t i = 0; i < pixels; ++i) {
-              dst[i * 4 + 0] = src[i * 4 + 2];
-              dst[i * 4 + 1] = src[i * 4 + 1];
-              dst[i * 4 + 2] = src[i * 4 + 0];
-              dst[i * 4 + 3] = src[i * 4 + 3];
+          if (!compositor_frame) {
+            // Convert only when the compositor scans out XBGR/ABGR (memory RGBX).
+            // Compositors using XRGB/ARGB (e.g. GNOME Mutter, KWin, Xorg) already
+            // produce BGRX in memory matching AV_PIX_FMT_BGR0.
+            const bool needs_rb_swap =
+              (frame.pixel_format == kDrmFormatXBGR8888 || frame.pixel_format == kDrmFormatABGR8888);
+            if (needs_rb_swap) {
+              const uint8_t *src = frame.data;
+              uint8_t *dst = img->data;
+              const size_t pixels = static_cast<size_t>(width) * height;
+              for (size_t i = 0; i < pixels; ++i) {
+                dst[i * 4 + 0] = src[i * 4 + 2];
+                dst[i * 4 + 1] = src[i * 4 + 1];
+                dst[i * 4 + 2] = src[i * 4 + 0];
+                dst[i * 4 + 3] = src[i * 4 + 3];
+              }
+            } else {
+              std::memcpy(img->data, frame.data, static_cast<size_t>(stride_) * height);
             }
-          } else {
-            std::memcpy(img->data, frame.data, static_cast<size_t>(stride_) * height);
-          }
 
-          VDISPLAY::blendCursor(display_name_, img->data, width, height, stride_);
+            VDISPLAY::blendCursor(display_name_, img->data, width, height, stride_);
+          }
           img->frame_timestamp = std::chrono::steady_clock::now();
 
           if (!push_captured_image_cb(std::move(img_out), true)) {
@@ -656,11 +706,7 @@ namespace platf {
 
       std::shared_ptr<img_t> alloc_img() override {
         auto img = std::make_shared<evdi_img_t>();
-        img->width = width;
-        img->height = height;
-        img->pixel_pitch = 4;
-        img->row_pitch = stride_;
-        img->data = new uint8_t[static_cast<size_t>(stride_) * height];
+        img->resize(width, height, stride_);
         return img;
       }
 
@@ -670,25 +716,33 @@ namespace platf {
 
       int dummy_img(img_t *img) override {
         if (!img) return -1;
-        if (img->width != width || img->height != height) {
-          delete[] img->data;
-          img->width = width;
-          img->height = height;
-          img->pixel_pitch = 4;
-          img->row_pitch = stride_;
-          img->data = new uint8_t[static_cast<size_t>(stride_) * height];
-        }
-        std::memset(img->data, 0, static_cast<size_t>(stride_) * height);
+        auto *image = static_cast<evdi_img_t *>(img);
+        image->resize(width, height, stride_);
+        std::fill(image->pixels.begin(), image->pixels.end(), 0);
         return 0;
       }
 
       ~evdi_display_t() override {
-        VDISPLAY::unregisterCaptureBuffer(display_name_);
+        if (evdi_buffer_registered_) {
+          VDISPLAY::unregisterCaptureBuffer(display_name_);
+        }
       }
 
     private:
+      bool start_evdi_capture() {
+        evdi_buffer_registered_ = VDISPLAY::registerCaptureBuffer(display_name_);
+        if (!evdi_buffer_registered_) {
+          BOOST_LOG(error) << "[evdi_grab] Failed to register capture buffer for " << display_name_;
+        }
+        return evdi_buffer_registered_;
+      }
+
+#ifdef SUNSHINE_HAS_GNOME_SCREENCAST
+      std::shared_ptr<gnome_screencast_t> screencast_;
+      bool native_screencast_ {false};
+#endif
+      bool evdi_buffer_registered_ {false};
       std::string display_name_;
-      mem_type_e mem_type_;
       std::chrono::nanoseconds delay_;
       int stride_ {0};
       int requested_width_ {0};
@@ -740,19 +794,18 @@ namespace platf {
 
     if (!backend->is_apply_responsive()) {
       BOOST_LOG(warning) << "[evdi_grab] startup recovery: " << backend->name()
-                         << " apply unresponsive — clearing stale restore state";
-      clear_restore_layout();
+                         << " apply unresponsive; preserving restore snapshot";
       return;
     }
 
     BOOST_LOG(info) << "[evdi_grab] startup recovery: restoring "
                     << restore_targets.size() << " outputs via " << backend->name();
-    if (backend->restore_outputs(restore_targets)) {
+    if (backend->restore_outputs(restore_targets) && backend->verify_outputs_enabled(restore_targets, 8000)) {
+      clear_restore_layout();
       BOOST_LOG(info) << "[evdi_grab] startup recovery complete";
     } else {
-      BOOST_LOG(warning) << "[evdi_grab] startup recovery failed — clearing state to avoid retry loop";
+      BOOST_LOG(warning) << "[evdi_grab] startup recovery failed; preserving restore snapshot";
     }
-    clear_restore_layout();
   }
 
 }  // namespace platf

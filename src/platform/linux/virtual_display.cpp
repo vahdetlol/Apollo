@@ -35,6 +35,10 @@
 #include <xf86drmMode.h>
 
 // local includes
+#ifdef SUNSHINE_HAS_GNOME_SCREENCAST
+  #include "display_backend.h"
+  #include "gnome_screencast.h"
+#endif
 #include "misc.h"
 #include "src/config.h"
 #include "src/logging.h"
@@ -192,6 +196,17 @@ namespace VDISPLAY {
     int drm_fd;
     bool active;
     bool using_evdi;
+#ifdef SUNSHINE_HAS_GNOME_SCREENCAST
+    std::shared_ptr<platf::gnome_screencast_t> screencast;
+#endif
+
+    bool can_capture() const {
+#ifdef SUNSHINE_HAS_GNOME_SCREENCAST
+      return using_evdi || screencast;
+#else
+      return using_evdi;
+#endif
+    }
   };
 
   static std::map<std::string, VirtualDisplayInfo> virtual_displays;
@@ -204,6 +219,10 @@ namespace VDISPLAY {
     int height;
     int stride;
     std::atomic<bool> update_ready;
+    bool update_pending {false};
+    bool cursor_dirty {false};
+    bool has_cached_frame {false};
+    bool registered {true};
     std::atomic<bool> mode_ready;
     std::atomic<int> mode_width;
     std::atomic<int> mode_height;
@@ -242,7 +261,7 @@ namespace VDISPLAY {
     }
   };
 
-  static std::map<std::string, std::unique_ptr<CaptureState>> capture_states;
+  static std::map<std::string, std::shared_ptr<CaptureState>> capture_states;
 
   struct SharedEvdiState {
     int device_index {-1};
@@ -798,6 +817,13 @@ namespace VDISPLAY {
       watchdog_thread.join();
     }
 
+#ifdef SUNSHINE_HAS_GNOME_SCREENCAST
+    for (auto &[_, display] : virtual_displays) {
+      if (display.screencast) {
+        display.screencast->stop();
+      }
+    }
+#endif
     virtual_displays.clear();
     capture_states.clear();
 
@@ -874,55 +900,12 @@ namespace VDISPLAY {
     return true;
   }
 
-  std::string createVirtualDisplay(
-    const char *s_client_uid,
-    const char *s_client_name,
-    uint32_t width,
-    uint32_t height,
-    uint32_t fps,
-    const uuid_util::uuid_t &guid
-  ) {
-    std::lock_guard<std::mutex> lock(vdisplay_mutex);
-
-    if (driver_status != DRIVER_STATUS::OK) {
-      BOOST_LOG(error) << "[VDISPLAY] Driver not initialized.";
-      return "";
-    }
-
-    std::string guid_str = guid.string();
-    std::string display_name = generate_display_name(guid);
-    uint32_t fps_hz = fps >= 1000 ? fps / 1000 : (fps > 0 ? fps : 60);
-
-    const uint32_t original_width = width;
-    const uint32_t original_height = height;
-    auto [capped_w, capped_h] = cap_to_displayable(width, height);
-    if (capped_w != width || capped_h != height) {
-      BOOST_LOG(info) << "[VDISPLAY] Capping requested " << width << "x"
-                      << height << " to " << capped_w << "x" << capped_h
-                      << " (EDID DTD limit); DisplayID block advertises original mode.";
-      width = capped_w;
-      height = capped_h;
-    }
-
-    BOOST_LOG(info) << "[VDISPLAY] Creating virtual display: " << display_name
-                    << " (" << width << "x" << height << "@" << fps_hz << "Hz)"
-                    << " for " << (s_client_name ? s_client_name : "")
-                    << " (" << (s_client_uid ? s_client_uid : "") << ")";
-
-    VirtualDisplayInfo vdinfo;
-    vdinfo.name = display_name;
-    vdinfo.guid_str = guid_str;
-    const bool using_displayid = (original_width != width || original_height != height);
-    vdinfo.width = using_displayid ? original_width : width;
-    vdinfo.height = using_displayid ? original_height : height;
-    vdinfo.fps = fps;
-    vdinfo.device_index = -1;
-    vdinfo.handle = nullptr;
-    vdinfo.drm_fd = -1;
-    vdinfo.active = true;
-    vdinfo.using_evdi = false;
-
+  static void attach_evdi_locked(VirtualDisplayInfo &vdinfo) {
     if (evdi_available) {
+      const auto original_width = vdinfo.width;
+      const auto original_height = vdinfo.height;
+      const auto [width, height] = cap_to_displayable(original_width, original_height);
+      const auto fps_hz = vdinfo.fps >= 1000 ? vdinfo.fps / 1000 : (vdinfo.fps ? vdinfo.fps : 60);
       if (shared_evdi.handle == nullptr) {
         int device = find_available_evdi_device();
         evdi_handle handle = nullptr;
@@ -976,6 +959,74 @@ namespace VDISPLAY {
       BOOST_LOG(info) << "[VDISPLAY] Using passthrough mode (no EVDI).";
     }
 
+  }
+
+  std::string createVirtualDisplay(
+    const char *s_client_uid,
+    const char *s_client_name,
+    uint32_t width,
+    uint32_t height,
+    uint32_t fps,
+    const uuid_util::uuid_t &guid
+  ) {
+    std::lock_guard<std::mutex> lock(vdisplay_mutex);
+
+    if (driver_status != DRIVER_STATUS::OK) {
+      BOOST_LOG(error) << "[VDISPLAY] Driver not initialized.";
+      return "";
+    }
+
+    std::string guid_str = guid.string();
+    std::string display_name = generate_display_name(guid);
+    uint32_t fps_hz = fps >= 1000 ? fps / 1000 : (fps > 0 ? fps : 60);
+
+    const uint32_t original_width = width;
+    const uint32_t original_height = height;
+    auto [capped_w, capped_h] = cap_to_displayable(width, height);
+    if (capped_w != width || capped_h != height) {
+      BOOST_LOG(info) << "[VDISPLAY] Capping requested " << width << "x"
+                      << height << " to " << capped_w << "x" << capped_h
+                      << " (EDID DTD limit); DisplayID block advertises original mode.";
+      width = capped_w;
+      height = capped_h;
+    }
+
+    BOOST_LOG(info) << "[VDISPLAY] Creating virtual display: " << display_name
+                    << " (" << width << "x" << height << "@" << fps_hz << "Hz)"
+                    << " for " << (s_client_name ? s_client_name : "")
+                    << " (" << (s_client_uid ? s_client_uid : "") << ")";
+
+    VirtualDisplayInfo vdinfo;
+    vdinfo.name = display_name;
+    vdinfo.guid_str = guid_str;
+    const bool using_displayid = (original_width != width || original_height != height);
+    vdinfo.width = using_displayid ? original_width : width;
+    vdinfo.height = using_displayid ? original_height : height;
+    vdinfo.fps = fps;
+    vdinfo.device_index = -1;
+    vdinfo.handle = nullptr;
+    vdinfo.drm_fd = -1;
+    vdinfo.active = true;
+    vdinfo.using_evdi = false;
+
+#ifdef SUNSHINE_HAS_GNOME_SCREENCAST
+    if (shared_evdi.refcount == 0) {
+      for (const auto &[_, existing] : virtual_displays) {
+        if (existing.screencast) {
+          vdinfo.screencast = existing.screencast;
+          break;
+        }
+      }
+      if (!vdinfo.screencast && platf::create_display_backend()->name() == "gnome-mutter") {
+        vdinfo.screencast = platf::gnome_screencast_t::start_virtual(original_width, original_height, fps_hz);
+      }
+    }
+    if (!vdinfo.screencast)
+#endif
+    {
+      attach_evdi_locked(vdinfo);
+    }
+
     virtual_displays[guid_str] = vdinfo;
     return display_name;
   }
@@ -995,13 +1046,24 @@ namespace VDISPLAY {
 
     auto cs_it = capture_states.find(guid_str);
     if (cs_it != capture_states.end()) {
+      auto state = cs_it->second;
+      std::lock_guard<std::mutex> grab_lock(state->grab_mutex);
+      state->registered = false;
       if (vdinfo.handle && evdi.unregister_buffer) {
-        evdi.unregister_buffer(vdinfo.handle, cs_it->second->buffer_id);
+        evdi.unregister_buffer(vdinfo.handle, state->buffer_id);
       }
       capture_states.erase(cs_it);
     }
 
     virtual_displays.erase(it);
+
+#ifdef SUNSHINE_HAS_GNOME_SCREENCAST
+    if (vdinfo.screencast && std::none_of(virtual_displays.begin(), virtual_displays.end(), [&](const auto &entry) {
+          return entry.second.screencast == vdinfo.screencast;
+        })) {
+      vdinfo.screencast->stop();
+    }
+#endif
 
     if (vdinfo.using_evdi && vdinfo.handle == shared_evdi.handle) {
       shared_evdi.refcount--;
@@ -1127,18 +1189,51 @@ namespace VDISPLAY {
     return matches;
   }
 
-  bool isEvdiDisplay(const std::string &displayName) {
-    if (!evdi_available) {
-      return false;
-    }
+  bool isCapturableVirtualDisplay(const std::string &displayName) {
     std::lock_guard<std::mutex> lock(vdisplay_mutex);
     for (const auto &[guid, vdinfo] : virtual_displays) {
-      if (vdinfo.name == displayName && vdinfo.using_evdi) {
+      if (vdinfo.name == displayName && vdinfo.can_capture()) {
         return true;
       }
     }
     return false;
   }
+
+#ifdef SUNSHINE_HAS_GNOME_SCREENCAST
+  std::shared_ptr<platf::gnome_screencast_t> findGnomeScreencast(const std::string &displayName) {
+    std::lock_guard<std::mutex> lock(vdisplay_mutex);
+    for (const auto &[_, display] : virtual_displays) {
+      if (display.name == displayName) {
+        return display.screencast;
+      }
+    }
+    return nullptr;
+  }
+
+  std::string gnomeVirtualConnector() {
+    std::lock_guard<std::mutex> lock(vdisplay_mutex);
+    for (const auto &[_, display] : virtual_displays) {
+      if (display.screencast) {
+        return display.screencast->connector();
+      }
+    }
+    return {};
+  }
+
+  bool fallBackToEvdi(const std::shared_ptr<platf::gnome_screencast_t> &screencast) {
+    std::lock_guard<std::mutex> lock(vdisplay_mutex);
+    screencast->stop();
+    bool attached = false;
+    for (auto &[_, display] : virtual_displays) {
+      if (display.screencast == screencast) {
+        display.screencast.reset();
+        attach_evdi_locked(display);
+        attached = attached || display.using_evdi;
+      }
+    }
+    return attached;
+  }
+#endif
 
   int getEvdiCardIndex(const std::string &displayName) {
     std::lock_guard<std::mutex> lock(vdisplay_mutex);
@@ -1150,10 +1245,10 @@ namespace VDISPLAY {
     return -1;
   }
 
-  std::string firstActiveEvdiName() {
+  std::string firstCapturableVirtualDisplay() {
     std::lock_guard<std::mutex> lock(vdisplay_mutex);
     for (const auto &[guid, vdinfo] : virtual_displays) {
-      if (vdinfo.active && vdinfo.using_evdi) {
+      if (vdinfo.active && vdinfo.can_capture()) {
         return vdinfo.name;
       }
     }
@@ -1184,6 +1279,9 @@ namespace VDISPLAY {
     void on_mode_changed(struct evdi_mode mode, void *user_data) {
       auto *state = static_cast<CaptureState *>(user_data);
       if (state) {
+        if (state->mode_pixel_format.load(std::memory_order_acquire) != mode.pixel_format) {
+          state->has_cached_frame = false;
+        }
         state->mode_width.store(mode.width, std::memory_order_release);
         state->mode_height.store(mode.height, std::memory_order_release);
         state->mode_pixel_format.store(mode.pixel_format, std::memory_order_release);
@@ -1201,6 +1299,7 @@ namespace VDISPLAY {
       auto *state = static_cast<CaptureState *>(user_data);
       if (!state) return;
       std::lock_guard<std::mutex> lock(state->cursor_mutex);
+      state->cursor_dirty = true;
       if (!cursor_set.enabled || cursor_set.buffer == nullptr ||
           cursor_set.width == 0 || cursor_set.height == 0) {
         state->cursor_enabled.store(false, std::memory_order_release);
@@ -1220,6 +1319,7 @@ namespace VDISPLAY {
     void on_cursor_move(struct evdi_cursor_move cursor_move, void *user_data) {
       auto *state = static_cast<CaptureState *>(user_data);
       if (!state) return;
+      state->cursor_dirty = true;
       state->cursor_pos_x.store(cursor_move.x, std::memory_order_release);
       state->cursor_pos_y.store(cursor_move.y, std::memory_order_release);
     }
@@ -1246,7 +1346,7 @@ namespace VDISPLAY {
       return true;
     }
 
-    auto state = std::make_unique<CaptureState>();
+    auto state = std::make_shared<CaptureState>();
     state->width = vdinfo.scanout_width > 0 ? vdinfo.scanout_width : static_cast<int>(vdinfo.width);
     state->height = vdinfo.scanout_height > 0 ? vdinfo.scanout_height : static_cast<int>(vdinfo.height);
     state->stride = state->width * 4;
@@ -1288,14 +1388,14 @@ namespace VDISPLAY {
                    int dst_stride) {
     if (!dst || dst_width <= 0 || dst_height <= 0) return;
 
-    CaptureState *state = nullptr;
+    std::shared_ptr<CaptureState> state;
     {
       std::lock_guard<std::mutex> lock(vdisplay_mutex);
       auto guid = find_guid_by_name_locked(displayName);
       if (guid.empty()) return;
       auto cs_it = capture_states.find(guid);
       if (cs_it == capture_states.end()) return;
-      state = cs_it->second.get();
+      state = cs_it->second;
     }
 
     if (!state->cursor_enabled.load(std::memory_order_acquire)) return;
@@ -1351,8 +1451,11 @@ namespace VDISPLAY {
     if (guid.empty()) return;
     auto cs_it = capture_states.find(guid);
     if (cs_it == capture_states.end()) return;
-    cs_it->second->mode_ready.store(false, std::memory_order_release);
-    cs_it->second->update_ready.store(false, std::memory_order_release);
+    auto &state = *cs_it->second;
+    std::lock_guard<std::mutex> grab_lock(state.grab_mutex);
+    state.has_cached_frame = false;
+    state.mode_ready.store(false, std::memory_order_release);
+    state.update_ready.store(false, std::memory_order_release);
   }
 
   void unregisterCaptureBuffer(const std::string &displayName) {
@@ -1369,10 +1472,13 @@ namespace VDISPLAY {
     }
 
     auto &vdinfo = virtual_displays[guid];
-    vdinfo.scanout_width = cs_it->second->mode_width.load(std::memory_order_acquire);
-    vdinfo.scanout_height = cs_it->second->mode_height.load(std::memory_order_acquire);
+    auto state = cs_it->second;
+    std::lock_guard<std::mutex> grab_lock(state->grab_mutex);
+    state->registered = false;
+    vdinfo.scanout_width = state->mode_width.load(std::memory_order_acquire);
+    vdinfo.scanout_height = state->mode_height.load(std::memory_order_acquire);
     if (vdinfo.handle && evdi.unregister_buffer) {
-      evdi.unregister_buffer(vdinfo.handle, cs_it->second->buffer_id);
+      evdi.unregister_buffer(vdinfo.handle, state->buffer_id);
     }
     capture_states.erase(cs_it);
 
@@ -1385,7 +1491,7 @@ namespace VDISPLAY {
     }
 
     evdi_handle handle = nullptr;
-    CaptureState *state = nullptr;
+    std::shared_ptr<CaptureState> state;
     {
       std::lock_guard<std::mutex> lock(vdisplay_mutex);
       auto guid = find_guid_by_name_locked(displayName);
@@ -1395,10 +1501,13 @@ namespace VDISPLAY {
       auto &vdinfo = virtual_displays[guid];
       if (!vdinfo.handle) return -1;
       handle = vdinfo.handle;
-      state = cs_it->second.get();
+      state = cs_it->second;
     }
 
     std::lock_guard<std::mutex> grab_lock(state->grab_mutex);
+    if (!state->registered) {
+      return -1;
+    }
 
     int fd = evdi.get_event_ready(handle);
     if (fd < 0) {
@@ -1412,7 +1521,7 @@ namespace VDISPLAY {
     ctx.crtc_state_handler = on_crtc_state;
     ctx.cursor_set_handler = on_cursor_set;
     ctx.cursor_move_handler = on_cursor_move;
-    ctx.user_data = state;
+    ctx.user_data = state.get();
 
     const auto resize_for_mode = [&]() {
       const int new_width = state->mode_width.load(std::memory_order_acquire);
@@ -1430,6 +1539,7 @@ namespace VDISPLAY {
       state->height = new_height;
       state->stride = new_width * 4;
       state->buffer.assign(static_cast<size_t>(state->stride) * state->height, 0);
+      state->has_cached_frame = false;
 
       evdi_buffer buffer {};
       buffer.id = state->buffer_id;
@@ -1453,41 +1563,60 @@ namespace VDISPLAY {
     }
     resize_for_mode();
 
-    state->update_ready.store(false, std::memory_order_release);
+    bool ready = state->update_ready.exchange(false, std::memory_order_acq_rel);
+    if (ready) {
+      state->update_pending = false;
+    } else if (!state->update_pending) {
+      ready = evdi.request_update(handle, state->buffer_id);
+      state->update_pending = !ready;
+    }
 
-    bool ready = evdi.request_update(handle, state->buffer_id);
-    if (!ready) {
-      auto deadline = std::chrono::steady_clock::now() +
-                      std::chrono::milliseconds(timeout_ms);
-
-      while (!state->update_ready.load(std::memory_order_acquire)) {
-        auto now = std::chrono::steady_clock::now();
-        if (now >= deadline) {
-          return 1;
+    using clock = std::chrono::steady_clock;
+    const auto deadline = clock::now() + std::chrono::milliseconds(timeout_ms);
+    auto cursor_deadline = clock::time_point::max();
+    while (!ready) {
+      const auto now = clock::now();
+      if (state->cursor_dirty && state->has_cached_frame) {
+        if (cursor_deadline == clock::time_point::max()) {
+          cursor_deadline = now + std::chrono::milliseconds(4);
         }
-        int remaining_ms = static_cast<int>(
-          std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+        if (now >= std::min(cursor_deadline, deadline)) {
+          break;
+        }
+      }
+      if (now >= deadline) {
+        return 1;
+      }
 
-        struct pollfd pfd {};
-        pfd.fd = fd;
-        pfd.events = POLLIN;
-        int rc = poll(&pfd, 1, remaining_ms);
-        if (rc < 0) {
-          if (errno == EINTR) continue;
+      const auto wake = std::min(cursor_deadline, deadline);
+      const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(wake - now);
+      pollfd pfd {fd, POLLIN, 0};
+      const int rc = poll(&pfd, 1, static_cast<int>(remaining.count()));
+      if (rc < 0 && errno != EINTR) {
+        return -1;
+      }
+      if (rc > 0) {
+        if (!(pfd.revents & POLLIN)) {
           return -1;
-        }
-        if (rc == 0) {
-          return 1;
         }
         evdi.handle_events(handle, &ctx);
         if (resize_for_mode()) {
-          return 1;
+          cursor_deadline = clock::time_point::max();
+        }
+        ready = state->update_ready.exchange(false, std::memory_order_acq_rel);
+        if (ready) {
+          state->update_pending = false;
         }
       }
     }
 
-    int num_rects = static_cast<int>(state->dirty_rects.size());
-    evdi.grab_pixels(handle, state->dirty_rects.data(), &num_rects);
+    int num_rects = 0;
+    if (ready) {
+      num_rects = static_cast<int>(state->dirty_rects.size());
+      evdi.grab_pixels(handle, state->dirty_rects.data(), &num_rects);
+      state->has_cached_frame = true;
+    }
+    state->cursor_dirty = false;
 
     timespec ts {};
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -1500,6 +1629,7 @@ namespace VDISPLAY {
     frame->timestamp_ns = static_cast<uint64_t>(ts.tv_sec) * 1'000'000'000ull +
                           static_cast<uint64_t>(ts.tv_nsec);
     frame->dirty_rect_count = num_rects;
+    frame->buffer_owner = state;
 
     return 0;
   }

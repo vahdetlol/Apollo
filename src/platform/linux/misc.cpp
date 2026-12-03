@@ -967,20 +967,20 @@ std::string get_local_ip_for_gateway() {
   }
 
   std::shared_ptr<display_t> display(mem_type_e hwdevice_type, const std::string &display_name, const video::config_t &config) {
-    std::string evdi_route_name = display_name;
-    if (evdi_route_name.empty() || !VDISPLAY::isEvdiDisplay(evdi_route_name)) {
-      auto active = VDISPLAY::firstActiveEvdiName();
+    std::string virtual_route_name = display_name;
+    if (virtual_route_name.empty() || !VDISPLAY::isCapturableVirtualDisplay(virtual_route_name)) {
+      auto active = VDISPLAY::firstCapturableVirtualDisplay();
       if (!active.empty()) {
-        evdi_route_name = active;
+        virtual_route_name = active;
       }
     }
-    if (!evdi_route_name.empty() && VDISPLAY::isEvdiDisplay(evdi_route_name)) {
-      BOOST_LOG(info) << "Screencasting with EVDI virtual display: "sv << evdi_route_name;
-      auto disp = evdi_display(hwdevice_type, evdi_route_name, config);
+    if (!virtual_route_name.empty() && VDISPLAY::isCapturableVirtualDisplay(virtual_route_name)) {
+      BOOST_LOG(info) << "Screencasting with virtual display: "sv << virtual_route_name;
+      auto disp = evdi_display(hwdevice_type, virtual_route_name, config);
       if (disp) {
         return disp;
       }
-      BOOST_LOG(warning) << "EVDI capture init failed for "sv << evdi_route_name
+      BOOST_LOG(warning) << "Virtual display capture init failed for "sv << virtual_route_name
                          << "; falling back to default backend"sv;
     }
 

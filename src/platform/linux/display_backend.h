@@ -54,7 +54,7 @@ namespace platf {
 
   /**
    * @brief Returns true if an output matches Apollo's EVDI EDID identity
-   *        ("APOLLO VDISP" or mode-keyed "APV..." from vendor "APL"/"Arlotto").
+   *        ("APOLLO VDISP" or mode-keyed "APV..." from vendor "APL"/"ARL"/"Arlotto").
    */
   bool is_apollo_evdi_identity(std::string_view vendor,
                                std::string_view product,
